@@ -165,7 +165,9 @@ def render_factor_ui():
 
     per = res["periods"]
     test = "🔒 锁定" if per["test"]["locked"] else f"{per['test']['start']} 起"
-    st.caption(f"行情截至 {res['data_as_of']} · 股票池 {res['universe']} 只 · "
+    pool = ("历史成分股（每天只用当天的沪深300 名单，无幸存者偏差）" if res.get("point_in_time")
+            else "当前沪深300 成分股（有幸存者偏差，结果偏乐观）")
+    st.caption(f"行情截至 {res['data_as_of']} · 股票池：{pool}，最新 {res['universe']} 只 · "
                f"研究期 {per['research']['start']} ~ {per['research']['end']} · "
                f"验证期 {per['validate']['start']} ~ {per['validate']['end']} · 测试期 {test} · "
                f"生成于 {res['generated_at']}")
