@@ -505,7 +505,8 @@ def build_dashboard_html(db_path: str) -> str:
 # Streamlit 页面入口
 # ══════════════════════════════════════════════════════════════════════════
 def render_quant_ui():
-    tab_dash, tab_month, tab_strat = st.tabs(["📊 选股 Dashboard", "📅 月度战记", "🧪 策略中心"])
+    tab_dash, tab_month, tab_strat, tab_fac = st.tabs(
+        ["📊 选股 Dashboard", "📅 月度战记", "🧪 策略中心", "🔬 因子研究"])
     with tab_dash:
         _render_dashboard()
     with tab_month:
@@ -514,6 +515,9 @@ def render_quant_ui():
     with tab_strat:
         import strategy_center
         strategy_center.render_strategy_ui()
+    with tab_fac:
+        import factor_center
+        factor_center.render_factor_ui()
 
 
 def _render_dashboard():
