@@ -390,6 +390,9 @@ def render_cn_ui():
     # 512040 国信价值ETF · BIAS200
     render_bias200_monitor()
 
+    # 562660 · 15 分钟 BIAS320 交易系统
+    render_bias_min_monitor()
+
     st.markdown("### 📈 A股量化分析工具箱")
     tab1, tab2, tab3, tab4 = st.tabs(["💼 模拟交易", "🔍 基础查询 (特定日期股价)", "📊 策略回测 (波段 vs 长持)", "🏆 排行榜"])
 
@@ -631,6 +634,168 @@ def render_bias200_monitor(code="512040", name="国信价值ETF",
             (line + rule).properties(
                 height=320, title=f"{name} BIAS{n} 走势（近 250 交易日）").interactive(),
             use_container_width=True)
+# =============================================================================
+# 562660 · 15 分钟 BIAS320 交易系统
+#   BIAS = (收盘 - 320 根 15 分钟K线均价) / 均价 × 100（三个参数都设 320，只剩一条线）
+#   空仓时：BIAS ≥ 1.5 满仓买入（趋势）；BIAS ≤ -17 满仓抄底
+#   持仓时：BIAS 从 1 以上回落到 ≤ 1 卖出（抄底买入后同样等这个卖出信号，中间的买入信号忽略）
+#   按每根 15 分钟K线收盘判断；状态从能取到的最早数据开始推演
+# =============================================================================
+BIAS_MIN_BUY, BIAS_MIN_SELL, BIAS_MIN_DIP = 1.5, 1.0, -17.0
+
+
+@st.cache_data(ttl=600)   # 15 分钟级别，10 分钟刷新一次
+def get_min_bias_data(code="562660", period="15", n=320):
+    """拉 ETF 分钟线，算 BIAS(n)。东财优先、新浪兜底；取不到返回 None。"""
+    df = None
+    try:
+        raw = ak.fund_etf_hist_min_em(symbol=code, period=period, adjust="qfq")
+        if raw is not None and not raw.empty:
+            df = raw.rename(columns={"时间": "date", "收盘": "close"})[["date", "close"]]
+    except Exception as e:
+        print("ETF 分钟线 EM 接口失败:", e)
+    if df is None or df.empty:
+        full = f"sh{code}" if code.startswith(("5", "6")) else f"sz{code}"
+        for fn_name in ("stock_zh_a_hist_min_sina", "stock_zh_a_minute"):   # 新旧版本 akshare 名字不同
+            fn = getattr(ak, fn_name, None)
+            if fn is None:
+                continue
+            try:
+                raw = fn(symbol=full, period=period, adjust="")
+                if raw is not None and not raw.empty:
+                    df = raw.rename(columns={"day": "date"})[["date", "close"]]
+                    break
+            except Exception as e:
+                print(f"ETF 分钟线 Sina({fn_name}) 接口失败:", e)
+    if df is None or df.empty:
+        return None
+    return _compute_bias(df, n)
+
+
+def bias_min_system(df, buy=BIAS_MIN_BUY, sell=BIAS_MIN_SELL, dip=BIAS_MIN_DIP):
+    """
+    逐根K线推演持仓状态。返回 (带 pos 列的 df, 成交列表)。
+    pos：1 = 满仓，0 = 空仓（当根K线收盘后的状态）。
+    """
+    d = df.dropna(subset=["bias"]).reset_index(drop=True).copy()
+    pos, prev, entry = 0, None, None
+    states, trades = [], []
+    for r in d.itertuples(index=False):
+        b = float(r.bias)
+        if pos == 0:
+            if b >= buy or b <= dip:
+                pos = 1
+                entry = {"time": r.date, "price": float(r.close), "bias": b,
+                         "kind": "趋势买入" if b >= buy else "抄底买入"}
+                trades.append({"时间": r.date, "动作": entry["kind"], "价格": float(r.close),
+                               "BIAS320": round(b, 2), "收益": None})
+        elif prev is not None and prev > sell and b <= sell:
+            pos = 0
+            ret = float(r.close) / entry["price"] - 1
+            trades.append({"时间": r.date, "动作": "卖出", "价格": float(r.close),
+                           "BIAS320": round(b, 2), "收益": ret})
+            entry = None
+        states.append(pos)
+        prev = b
+    d["pos"] = states
+    return d, trades, entry
+
+
+def render_bias_min_monitor(code="562660", period="15", n=320):
+    with st.container(border=True):
+        st.markdown(f"#### 📊 {code} · {period} 分钟 BIAS{n} 交易系统")
+        df = get_min_bias_data(code, period, n)
+        valid = df.dropna(subset=["bias"]) if df is not None else None
+        if valid is None or valid.empty:
+            st.warning(f"暂时无法获取 {code} 足够的 {period} 分钟数据来计算 BIAS{n}"
+                       f"（需至少 {n} 根K线，约 {n // 16} 个交易日）。请稍后重试。")
+            return
+
+        d, trades, entry = bias_min_system(df)
+        last = d.iloc[-1]
+        bias, close, ma = float(last["bias"]), float(last["close"]), float(last["ma"])
+        t = pd.Timestamp(last["date"]).strftime("%Y-%m-%d %H:%M")
+        just = trades[-1] if trades and pd.Timestamp(trades[-1]["时间"]) == pd.Timestamp(last["date"]) else None
+
+        # ── 状态横幅 ─────────────────────────────────────────────
+        if just and just["动作"] != "卖出":
+            st.success(f"**【最新信号：{just['动作']}】** ▶ 满仓买入 **{code}**　"
+                       f"BIAS{n} = **{bias:+.2f}%**　价格 {close:.3f}", icon="✅")
+        elif just:
+            st.error(f"**【最新信号：卖出】** ▶ 清仓 **{code}**　BIAS{n} = **{bias:+.2f}%** "
+                     f"回落到 ≤ {BIAS_MIN_SELL:g}%　本笔 {just['收益']:+.2%}", icon="🔴")
+        elif entry:
+            ret = close / entry["price"] - 1
+            st.info(f"**【持仓中：{entry['kind']}】** {pd.Timestamp(entry['time']):%m-%d %H:%M} "
+                    f"买入价 {entry['price']:.3f}，当前 {close:.3f}（{ret:+.2%}）　"
+                    f"等 BIAS{n} 回落到 ≤ {BIAS_MIN_SELL:g}% 卖出", icon="📈")
+        else:
+            st.info(f"**【空仓观望】** BIAS{n} = **{bias:+.2f}%**　"
+                    f"等 ≥ {BIAS_MIN_BUY:g}% 趋势买入，或 ≤ {BIAS_MIN_DIP:g}% 抄底", icon="⏸️")
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric(f"BIAS{n}（{t}）", f"{bias:+.2f}%")
+        c2.metric("最新价", f"{close:.3f}")
+        c3.metric(f"{n} 根均价", f"{ma:.3f}")
+
+        # ── 走势图：BIAS + 阈值线 + 买卖点 ─────────────────────────
+        plot = d.tail(16 * 40).copy()                 # 近 40 个交易日
+        plot["date"] = pd.to_datetime(plot["date"])
+        plot["i"] = range(len(plot))                  # 按K线序号画，跳过午休和隔夜空档
+        line = alt.Chart(plot).mark_line(color="#1E90FF").encode(
+            x=alt.X("i:Q", title=None, axis=None),
+            y=alt.Y("bias:Q", title=f"BIAS{n} (%)", scale=alt.Scale(zero=False)),
+            tooltip=[alt.Tooltip("date:T", title="时间", format="%m-%d %H:%M"),
+                     alt.Tooltip("bias:Q", title=f"BIAS{n}", format="+.2f"),
+                     alt.Tooltip("close:Q", title="价格", format=".3f")])
+        lo, hi = float(plot["bias"].min()), float(plot["bias"].max())
+        levels = [v for v in (BIAS_MIN_BUY, BIAS_MIN_SELL, BIAS_MIN_DIP) if lo - 1 <= v <= hi + 1]
+        layers = [line]
+        if levels:
+            layers.append(alt.Chart(pd.DataFrame({"y": levels})).mark_rule(
+                strokeDash=[4, 4], color="#888").encode(y="y:Q"))
+        tr = pd.DataFrame(trades)
+        if len(tr):
+            tr["时间"] = pd.to_datetime(tr["时间"])
+            tr = tr.merge(plot[["date", "i"]], left_on="时间", right_on="date")
+            if len(tr):
+                tr["side"] = tr["动作"].map(lambda a: "卖出" if a == "卖出" else "买入")
+                layers.append(alt.Chart(tr).mark_point(size=90, filled=True).encode(
+                    x="i:Q", y="BIAS320:Q",
+                    color=alt.Color("side:N", scale=alt.Scale(domain=["买入", "卖出"],
+                                                              range=["#d62728", "#2ca02c"]),
+                                    legend=alt.Legend(title=None, orient="top")),
+                    shape=alt.Shape("side:N", scale=alt.Scale(domain=["买入", "卖出"],
+                                                              range=["triangle-up", "triangle-down"]),
+                                    legend=None),
+                    tooltip=[alt.Tooltip("时间:T", format="%m-%d %H:%M"), "动作", "价格",
+                             alt.Tooltip("BIAS320:Q", format="+.2f")]))
+        st.altair_chart(alt.layer(*layers).properties(
+            height=300, title=f"{code} BIAS{n} 走势（近 40 个交易日，{period} 分钟K线）"),
+            width="stretch")
+
+        # ── 历史信号 + 简单回测 ─────────────────────────────────────
+        start = pd.Timestamp(d["date"].iloc[0]).strftime("%Y-%m-%d")
+        sells = [x for x in trades if x["收益"] is not None]
+        strat = 1.0
+        for x in sells:
+            strat *= 1 + x["收益"]
+        if entry:
+            strat *= close / entry["price"]
+        hold = close / float(d["close"].iloc[0])
+        st.caption(f"规则：空仓时 BIAS{n} ≥ {BIAS_MIN_BUY:g}% 满仓买入，≤ {BIAS_MIN_DIP:g}% 满仓抄底；"
+                   f"持仓时 BIAS{n} 回落到 ≤ {BIAS_MIN_SELL:g}% 卖出。"
+                   f"按每根 {period} 分钟K线收盘判断，最新一根可能还没走完。"
+                   f"　·　数据 {start} 起（接口能取到的范围），这段时间系统 {strat - 1:+.2%}，"
+                   f"一直持有 {hold - 1:+.2%}，不含交易费用　·　仅供参考，非投资建议")
+        if trades:
+            with st.expander(f"🕒 历史信号（{len(trades)} 次）"):
+                show = pd.DataFrame(trades[::-1])
+                show["时间"] = pd.to_datetime(show["时间"]).dt.strftime("%Y-%m-%d %H:%M")
+                show["收益"] = show["收益"].map(lambda v: "" if v is None or pd.isna(v) else f"{v:+.2%}")
+                st.dataframe(show, width="stretch", hide_index=True)
+
+
 # =============================================================================
 # 5. 模拟交易界面逻辑 (由 Tab 1 调用)
 # =============================================================================
